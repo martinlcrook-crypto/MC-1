@@ -9,9 +9,14 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from flask import Flask, jsonify, redirect, request, send_from_directory, session as flask_session
+from flask import Flask, Response, jsonify, redirect, request, send_from_directory, session as flask_session
 import requests
 
+from client_inventory import (
+    build_inventory_csv,
+    extract_port_profiles_from_templates,
+    query_client_inventory,
+)
 from history_store import init_history_db, query_history, record_snapshot
 from mist_chat import answer_mist_chat
 from nac_rejects import collect_nac_server_rejects, format_mac, mist_device_uuid_from_mac, normalize_mac
@@ -3463,6 +3468,176 @@ def api_chat():
         "api_quota": get_mist_api_quota_snapshot(),
     }
     resp = jsonify(out)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+_inventory_cache_lock = threading.Lock()
+_inventory_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+INVENTORY_CACHE_TTL_SECONDS = 1800
+INVENTORY_CACHE_MAX_ENTRIES = 20
+
+
+def _cached_ap_info_map() -> Optional[Dict[str, Dict[str, Any]]]:
+    ap_map: Dict[str, Dict[str, Any]] = {}
+    with _cache_lock:
+        if isinstance(_cache_data, dict):
+            for key in ("top_aps", "offline_aps", "slow_aps"):
+                for ap in _cache_data.get(key) or []:
+                    if not isinstance(ap, dict):
+                        continue
+                    am = normalize_mac(ap.get("mac"))
+                    if am and am not in ap_map:
+                        ap_map[am] = {
+                            "name": str(ap.get("name") or format_mac(am)),
+                            "id": str(ap.get("id") or ""),
+                            "site_id": str(ap.get("site_id") or ""),
+                        }
+    return ap_map or None
+
+
+@app.get("/api/client-inventory/meta")
+def api_client_inventory_meta():
+    if not _is_authenticated():
+        return jsonify({"error": "Authentication required", "login_required": True}), 401
+    if not MIST_ORG_ID or not MIST_API_TOKEN:
+        return jsonify({"error": "Missing MIST_ORG_ID or MIST_API_TOKEN in environment."}), 500
+
+    port_profiles: List[str] = []
+    session = _new_mist_session()
+    try:
+        templates = _get_network_templates_cached(session)
+        port_profiles = extract_port_profiles_from_templates(templates)
+    except MistRateLimitError as exc:
+        return jsonify({"error": str(exc), "api_quota": get_mist_api_quota_snapshot()}), 429
+    except Exception:
+        port_profiles = []
+    finally:
+        session.close()
+
+    sites_out: List[Dict[str, str]] = []
+    ssids_out: List[str] = []
+    with _cache_lock:
+        if isinstance(_cache_data, dict):
+            for s in _cache_data.get("sites") or []:
+                if isinstance(s, dict) and s.get("id"):
+                    sites_out.append({"id": str(s["id"]), "name": str(s.get("name") or s["id"])})
+            ssids_raw = _cache_data.get("ssid_breakdown") or {}
+            if isinstance(ssids_raw, dict):
+                ssids_out = sorted(str(k) for k in ssids_raw.keys() if k)
+    sites_out.sort(key=lambda s: s["name"].lower())
+
+    resp = jsonify({
+        "port_profiles": port_profiles,
+        "ssids": ssids_out,
+        "sites": sites_out,
+        "api_quota": get_mist_api_quota_snapshot(),
+    })
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.post("/api/client-inventory/query")
+def api_client_inventory_query():
+    if not _is_authenticated():
+        return jsonify({"error": "Authentication required", "login_required": True}), 401
+    if not MIST_ORG_ID or not MIST_API_TOKEN:
+        return jsonify({"error": "Missing MIST_ORG_ID or MIST_API_TOKEN in environment."}), 500
+
+    filters = request.get_json(silent=True) or {}
+    if not isinstance(filters, dict):
+        return jsonify({"error": "Invalid filter payload."}), 400
+
+    session = _new_mist_session()
+    calls_used = 0
+    try:
+        result = query_client_inventory(
+            session=session,
+            api_host=MIST_API_HOST,
+            ui_host=MIST_UI_HOST,
+            org_id=MIST_ORG_ID,
+            filters=filters,
+            site_name_map=_cached_site_name_map(),
+            switch_info_map=_cached_switch_info_map(),
+            ap_info_map=None,  # Let inventory resolve full org AP MAC->name map once (1 call when wireless enabled)
+        )
+    except MistRateLimitError as exc:
+        return jsonify({"error": str(exc), "api_quota": get_mist_api_quota_snapshot()}), 429
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else 502
+        return jsonify({"error": f"Mist API returned HTTP {status}", "api_quota": get_mist_api_quota_snapshot()}), 502
+    except Exception as exc:
+        return jsonify({"error": f"Client inventory query failed: {exc}", "api_quota": get_mist_api_quota_snapshot()}), 502
+    finally:
+        calls_used = session.call_count
+        session.close()
+
+    query_id = secrets.token_urlsafe(12)
+    now_ts = time.time()
+    with _inventory_cache_lock:
+        # Evict expired or oldest entries
+        expired = [k for k, (ts, _) in _inventory_cache.items() if now_ts - ts > INVENTORY_CACHE_TTL_SECONDS]
+        for k in expired:
+            _inventory_cache.pop(k, None)
+        if len(_inventory_cache) >= INVENTORY_CACHE_MAX_ENTRIES:
+            oldest_k = min(_inventory_cache.items(), key=lambda kv: kv[1][0])[0]
+            _inventory_cache.pop(oldest_k, None)
+        _inventory_cache[query_id] = (now_ts, result)
+
+    out = dict(result)
+    out["query_id"] = query_id
+    out["calls_used"] = calls_used
+    out["fetched_at"] = datetime.now(timezone.utc).isoformat()
+    out["api_quota"] = get_mist_api_quota_snapshot()
+    resp = jsonify(out)
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/api/client-inventory/export.csv")
+def api_client_inventory_export_csv():
+    if not _is_authenticated():
+        return jsonify({"error": "Authentication required", "login_required": True}), 401
+
+    query_id = (request.args.get("query_id") or "").strip()
+    tz_name = (request.args.get("tz") or "Europe/London").strip() or "Europe/London"
+    refine = (request.args.get("refine") or "").strip().lower()
+
+    cached_result: Optional[Dict[str, Any]] = None
+    with _inventory_cache_lock:
+        entry = _inventory_cache.get(query_id)
+        if entry is not None and (time.time() - entry[0]) <= INVENTORY_CACHE_TTL_SECONDS:
+            cached_result = entry[1]
+
+    if cached_result is None:
+        return jsonify({"error": "Export expired or not found. Please re-run the Client Inventory query."}), 404
+
+    clients = list(cached_result.get("clients") or [])
+    if refine:
+        clients = [
+            c for c in clients
+            if refine in " ".join([
+                str(c.get("conn_type") or ""),
+                str(c.get("mac") or ""),
+                str(c.get("manufacture") or ""),
+                str(c.get("hostname") or ""),
+                str(c.get("username") or ""),
+                str(c.get("device_type") or ""),
+                str(c.get("ip") or ""),
+                "" if c.get("vlan") is None else str(c.get("vlan")),
+                str(c.get("site_name") or ""),
+                str(c.get("device_name") or ""),
+                str(c.get("port_or_band") or ""),
+                str(c.get("port_profile") or ""),
+                str(c.get("ssid") or ""),
+            ]).lower()
+        ]
+
+    csv_text = build_inventory_csv(clients, tz_name=tz_name)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
+    filename = f"mist-client-inventory-{stamp}.csv"
+    resp = Response(csv_text, mimetype="text/csv; charset=utf-8")
+    resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
     resp.headers["Cache-Control"] = "no-store"
     return resp
 

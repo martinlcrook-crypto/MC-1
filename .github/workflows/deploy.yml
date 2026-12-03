@@ -10,6 +10,33 @@ jobs:
   deploy:
     runs-on: self-hosted
     steps:
+      - name: Pre-deploy Health Snapshot
+        run: |
+          echo "=== SYSTEM UPTIME / MEMORY / DISK ==="
+          uptime || true
+          free -m || true
+          df -h / || true
+          echo "=== PUBLIC IP vs DUCKDNS ==="
+          echo "EC2 Public IP: $(curl -fsS --max-time 4 https://checkip.amazonaws.com 2>&1 || true)"
+          echo "DuckDNS IP:    $(getent hosts mc-uop-mist.duckdns.org 2>&1 || true)"
+          echo "=== SYSTEMD SERVICES ==="
+          for svc in nginx mist-dashboard duckdns-update.timer duckdns-update.service certbot-renew.timer; do
+            printf '%-25s active=%-10s enabled=%s\n' "$svc" \
+              "$(systemctl is-active "$svc" 2>/dev/null || echo inactive)" \
+              "$(systemctl is-enabled "$svc" 2>/dev/null || echo unknown)"
+          done
+          echo "=== LISTENING SOCKETS ==="
+          sudo ss -tlnp '( sport = :80 or sport = :443 or sport = :8080 )' || true
+          echo "=== PRE-RESTART HEALTH PROBES ==="
+          echo "8080: $(curl -sS --max-time 4 -w ' [HTTP %{http_code}]' http://127.0.0.1:8080/health 2>&1 || true)"
+          echo "443:  $(curl -sS --max-time 4 -w ' [HTTP %{http_code}]' --resolve 'mc-uop-mist.duckdns.org:443:127.0.0.1' https://mc-uop-mist.duckdns.org/health 2>&1 || true)"
+          echo "=== RECENT MIST-DASHBOARD LOGS ==="
+          sudo journalctl -u mist-dashboard -n 25 --no-pager 2>&1 || true
+          echo "=== RECENT NGINX ERROR LOG ==="
+          sudo tail -n 20 /var/log/nginx/error.log 2>&1 || true
+          echo "=== RECENT DUCKDNS LOGS ==="
+          sudo journalctl -u duckdns-update.service -n 10 --no-pager 2>&1 || true
+
       - name: Deploy Mist Dashboard via systemd
         env:
           MIST_ORG_ID: ${{ secrets.MIST_ORG_ID }}
@@ -71,8 +98,9 @@ jobs:
 
           # Keep mist-dashboard reliably serving on 8080 (or 80+8080 if port 80 is free)
           PORT80_OWNER=""
-          if sudo systemctl is-active --quiet nginx 2>/dev/null; then
+          if sudo systemctl is-active --quiet nginx 2>/dev/null || command -v nginx >/dev/null 2>&1; then
             PORT80_OWNER="nginx"
+            sudo systemctl enable nginx 2>/dev/null || true
           elif sudo systemctl is-active --quiet httpd 2>/dev/null; then
             PORT80_OWNER="httpd"
           elif sudo systemctl is-active --quiet apache2 2>/dev/null; then
@@ -211,7 +239,7 @@ jobs:
           WorkingDirectory=/home/ec2-user/MC-1
           EnvironmentFile=/home/ec2-user/MC-1/.env
           AmbientCapabilities=CAP_NET_BIND_SERVICE
-          ExecStart=/home/ec2-user/MC-1/.venv/bin/waitress-serve --listen="${WAITRESS_LISTEN}" app:app
+          ExecStart=/home/ec2-user/MC-1/.venv/bin/waitress-serve --threads=12 --listen="${WAITRESS_LISTEN}" app:app
           Restart=always
           RestartSec=3
 
@@ -335,7 +363,7 @@ jobs:
 
             sudo setsebool -P httpd_can_network_connect 1 2>/dev/null || true
             sudo nginx -t
-            sudo systemctl reload nginx
+            sudo systemctl reload nginx || sudo systemctl restart nginx
           elif [ "$PORT80_OWNER" = "httpd" ]; then
             sudo tee /etc/httpd/conf.d/mist-dashboard.conf >/dev/null <<'HTTPD'
           <VirtualHost *:80>
